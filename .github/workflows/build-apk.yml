@@ -1,0 +1,78 @@
+name: Build AzadChat APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Extract zip and find Android project
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/src"
+          mkdir -p "$WORK"
+          n=0
+          extract() {
+            while IFS= read -r z; do
+              n=$((n+1))
+              echo "Extracting: $z"
+              unzip -oq "$z" -d "$WORK/z$n" || echo "::warning::Could not fully extract $z"
+            done
+          }
+          find . -type f -iname '*.zip' -not -path './.git/*' | sort -V | extract
+          # zips inside zips (one level)
+          find "$WORK" -type f -iname '*.zip' | sort -V | extract
+
+          BEST=""; BEST_CODE=-1
+          while IFS= read -r s; do
+            d=$(dirname "$s")
+            files=$(find "$d" -maxdepth 2 -type f \( -name 'build.gradle' -o -name 'build.gradle.kts' \))
+            [ -n "$files" ] || continue
+            grep -q 'applicationId' $files 2>/dev/null || continue
+            code=$(cat $files | sed -nE 's/.*versionCode[ =]+([0-9]+).*/\1/p' | head -n1)
+            code=${code:-0}
+            echo "Found project: $d (versionCode $code)"
+            if [ "$code" -ge "$BEST_CODE" ]; then BEST="$d"; BEST_CODE=$code; fi
+          done < <(find . "$WORK" -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -not -path '*/.git/*')
+
+          if [ -z "$BEST" ]; then
+            echo "::error::Android project not found (no settings.gradle)"
+            find . "$WORK" -maxdepth 4 | head -n 100
+            exit 1
+          fi
+          BEST=$(realpath "$BEST")
+          echo "Using: $BEST"
+          echo "PROJECT_DIR=$BEST" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APK
+        run: gradle -p "$PROJECT_DIR" assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          ver=$(grep -rhE 'versionName[ =]+"' "$PROJECT_DIR" --include='build.gradle*' | head -n1 | cut -d'"' -f2)
+          apk=$(find "$PROJECT_DIR" -type f -path '*outputs/apk/debug/*.apk' | head -n1)
+          cp "$apk" "out/AzadChat-${ver:-debug}.apk"
+          ls -lh out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AzadChat-APK
+          path: out/*.apk
+          if-no-files-found: error
